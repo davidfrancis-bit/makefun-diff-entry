@@ -26,15 +26,16 @@ const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function tokenize(text) {
+/** Split a text after every "\n": the parts without the separator, the line count, and whether it ends with one. */
+function splitLines(text) {
   const parts = text.split('\n');
-  const lines = new Array(parts.length);
-  const last = parts.length - 1;
-  for (let i = 0; i < last; i++) lines[i] = parts[i] + '\n';
-  if (parts[last] !== '') lines[last] = parts[last];
-  else lines.length = last;
-  return lines;
+  let n = parts.length;
+  let endsNL = false;
+  if (parts[n - 1] === '') {
+    n--;
+    endsNL = true;
+  }
+  return { parts, n, endsNL };
 }
 
 /**
@@ -63,25 +64,52 @@ function editRuns(a, b) {
 
   // d >= 1. Diagonal k = 2j - d, j = 0..d. The deletion comes from diagonal k - 1
   // (vp[j - 1]) and the insertion from diagonal k + 1 (vp[j]); the value before
-  // this one (vp[j - 1] of the previous j) is carried in xd, so each step reads
-  // the previous V once. Stored values are x + 1, 0 = unreachable.
+  // this one is carried in xd, so each step reads the previous V once. Stored
+  // values are x + 1, 0 = unreachable.
+  //
+  // Two facts trim the per-step work (Kf = n - m, the final diagonal):
+  // - a deletion's old line only runs out when k > Kf, an insertion's new line
+  //   only when k < Kf, so each side's bound check is skipped on its safe side;
+  // - only the diagonal k = Kf can reach both ends, so the end test runs there.
+  // j = 0 takes insertions only, j = d deletions only; the interior splits at
+  // k = Kf into a part below it, the diagonal itself, and a part above it.
+  const Kf = n - m;
   outer: for (let d = 1; D < 0 && d <= n + m; d++) {
     const v = new Int32Array(d + 1);
     const vp = Vs[d - 1];
-    let xd = 0;
-    let k = -d;
-    for (let j = 0; j <= d; j++, k += 2) {
-      const xi = j < d ? vp[j] : 0;
-      // A deletion consumes old line xd - 1 (must exist); an insertion consumes
-      // new line xi - k - 2 (must exist). -2 marks the unavailable side; the
-      // deletion wins when both sides reach the same point.
-      const byDel = xd !== 0 && xd - 1 < n ? xd - 1 : -2;
+    // j = 0, k = -d: insertion only, from vp[0].
+    {
+      const xi = vp[0];
+      if (xi !== 0 && (-d >= Kf || xi + d - 2 < m)) {
+        let x = xi - 1;
+        let y = x + d;
+        while (x < n && y < m && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        v[0] = x + 1;
+        if (-d === Kf && x === n) {
+          D = d;
+          K = -d;
+          Vs.push(v);
+          break outer;
+        }
+      }
+    }
+    let xd = vp[0];
+    // Interior j = 1..d-1. k < Kf iff 2j < Kf + d; jK2 = Kf + d = 2 * jK.
+    const jK2 = Kf + d;
+    // Segment A: k < Kf (deletion always in bounds). j <= ceil(jK2/2) - 1.
+    let jA = Math.ceil(jK2 / 2) - 1;
+    if (jA > d - 1) jA = d - 1;
+    for (let j = 1, k = 2 - d; j <= jA; j++, k += 2) {
+      const xi = vp[j];
+      const byDel = xd !== 0 ? xd - 1 : -2;
       const byIns = xi !== 0 && xi - k - 2 < m ? xi - 2 : -2;
       if (byDel === -2 && byIns === -2) {
         xd = xi;
         continue;
       }
-      // Deletion: x is the stored xd (xPrevDel + 1); insertion: x is xi - 1.
       let x = byDel >= byIns ? xd : xi - 1;
       xd = xi;
       let y = x - k;
@@ -90,11 +118,69 @@ function editRuns(a, b) {
         y++;
       }
       v[j] = x + 1;
-      if (x === n && y === m) {
-        D = d;
-        K = k;
-        Vs.push(v);
-        break outer;
+    }
+    // Segment B: k = Kf, when jK2 is even and the diagonal is interior.
+    // Both sides always in bounds; only this diagonal can end the search.
+    if (jK2 % 2 === 0) {
+      const j = jK2 / 2;
+      if (j >= 1 && j <= d - 1) {
+        const xi = vp[j];
+        const byDel = xd !== 0 ? xd - 1 : -2;
+        const byIns = xi !== 0 ? xi - 2 : -2;
+        if (byDel !== -2 || byIns !== -2) {
+          let x = byDel >= byIns ? xd : xi - 1;
+          let y = x - Kf;
+          while (x < n && y < m && a[x] === b[y]) {
+            x++;
+            y++;
+          }
+          v[j] = x + 1;
+          if (x === n) {
+            D = d;
+            K = Kf;
+            Vs.push(v);
+            break outer;
+          }
+        }
+        xd = xi;
+      }
+    }
+    // Segment C: k > Kf (insertion always in bounds). j >= floor(jK2/2) + 1.
+    let jC = Math.floor(jK2 / 2) + 1;
+    if (jC < 1) jC = 1;
+    for (let j = jC, k = 2 * j - d; j <= d - 1; j++, k += 2) {
+      const xi = vp[j];
+      const byDel = xd !== 0 && xd - 1 < n ? xd - 1 : -2;
+      const byIns = xi !== 0 ? xi - 2 : -2;
+      if (byDel === -2 && byIns === -2) {
+        xd = xi;
+        continue;
+      }
+      let x = byDel >= byIns ? xd : xi - 1;
+      xd = xi;
+      let y = x - k;
+      while (x < n && y < m && a[x] === b[y]) {
+        x++;
+        y++;
+      }
+      v[j] = x + 1;
+    }
+    // j = d, k = d: deletion only, from xd (= vp[d - 1]).
+    {
+      if (xd !== 0 && (d <= Kf || xd - 1 < n)) {
+        let x = xd;
+        let y = x - d;
+        while (x < n && y < m && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        v[d] = x + 1;
+        if (d === Kf && x === n) {
+          D = d;
+          K = d;
+          Vs.push(v);
+          break outer;
+        }
       }
     }
     Vs.push(v);
@@ -160,12 +246,12 @@ function editRuns(a, b) {
   return runs;
 }
 
-/** A line as the patch writes it: op + line, plus "\n%\n" when the line had no newline. */
-function pushWritten(out, op, line) {
-  if (line.charCodeAt(line.length - 1) === 10) {
-    out.push(op, line);
+/** A line as the patch writes it: op + part + "\n", plus "%\n" when the line had no newline. */
+function pushWritten(out, op, part, terminated) {
+  if (terminated) {
+    out.push(op, part, '\n');
   } else {
-    out.push(op, line, '\n%\n');
+    out.push(op, part, '\n%\n');
   }
 }
 
@@ -174,33 +260,51 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const aStr = tokenize(input.old);
-  const bStr = tokenize(input.new);
-  const n = aStr.length;
-  const m = bStr.length;
+  const aSplit = splitLines(input.old);
+  const bSplit = splitLines(input.new);
+  const aParts = aSplit.parts;
+  const bParts = bSplit.parts;
+  const n = aSplit.n;
+  const m = bSplit.n;
+  const oldEndsNL = aSplit.endsNL;
+  const newEndsNL = bSplit.endsNL;
 
   // Line ids: one shared map, so equal lines get equal ids in both texts.
+  // Keys are the parts without "\n": every line but a bare last line ends with
+  // one, so only a bare last line needs its own id (it never equals a
+  // terminated line, and the two bare last lines are equal iff their parts are).
   const ids = new Map();
+  let nextId = 0;
   const aId = new Int32Array(n);
-  for (let i = 0; i < n; i++) {
-    const s = aStr[i];
+  const bId = new Int32Array(m);
+  const oldBare = n > 0 && !oldEndsNL;
+  const newBare = m > 0 && !newEndsNL;
+  let oldBareId = -1;
+  if (oldBare) oldBareId = nextId++;
+  const aEnd = oldBare ? n - 1 : n;
+  for (let i = 0; i < aEnd; i++) {
+    const s = aParts[i];
     let id = ids.get(s);
     if (id === undefined) {
-      id = ids.size;
+      id = nextId++;
       ids.set(s, id);
     }
     aId[i] = id;
   }
-  const bId = new Int32Array(m);
-  for (let i = 0; i < m; i++) {
-    const s = bStr[i];
+  if (oldBare) aId[n - 1] = oldBareId;
+  let newBareId = -1;
+  if (newBare) newBareId = oldBare && aParts[n - 1] === bParts[m - 1] ? oldBareId : nextId++;
+  const bEnd = newBare ? m - 1 : m;
+  for (let i = 0; i < bEnd; i++) {
+    const s = bParts[i];
     let id = ids.get(s);
     if (id === undefined) {
-      id = ids.size;
+      id = nextId++;
       ids.set(s, id);
     }
     bId[i] = id;
   }
+  if (newBare) bId[m - 1] = newBareId;
 
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
@@ -271,12 +375,12 @@ export function run(input) {
     let at = oldStart;
     for (let ci = 0; ci < h.length; ci++) {
       const c = h[ci];
-      for (; at < c.o; at++) pushWritten(out, '=', aStr[at]);
-      for (let i = 0; i < c.dels; i++) pushWritten(out, '-', aStr[c.o + i]);
-      for (let i = 0; i < c.ins; i++) pushWritten(out, '+', bStr[c.p + i]);
+      for (; at < c.o; at++) pushWritten(out, '=', aParts[at], at < n - 1 || oldEndsNL);
+      for (let i = 0; i < c.dels; i++) pushWritten(out, '-', aParts[c.o + i], c.o + i < n - 1 || oldEndsNL);
+      for (let i = 0; i < c.ins; i++) pushWritten(out, '+', bParts[c.p + i], c.p + i < m - 1 || newEndsNL);
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) pushWritten(out, '=', aStr[at]);
+    for (; at < oldEnd; at++) pushWritten(out, '=', aParts[at], at < n - 1 || oldEndsNL);
   }
   return out.join('');
 }
